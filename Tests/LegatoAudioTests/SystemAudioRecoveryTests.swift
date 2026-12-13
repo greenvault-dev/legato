@@ -63,6 +63,40 @@ private actor RecoveredChunks {
         await source.stop()
     }
 
+    @Test(.timeLimit(.minutes(1)))
+    func pollsDetectMissingCallbacksOnlyDuringActivePlayback() async throws {
+        let taps = Mutex<[TestTap]>([]), now = Mutex(0.0)
+        let source = SystemAudioSource(clock: { now.withLock { $0 } }, build: { _, callback in
+            let tap = TestTap(callback)
+            taps.withLock { $0.append(tap) }
+            return tap.lease()
+        })
+        func poll(_ time: Double, active: Bool = true) {
+            now.withLock { $0 = time }
+            source.updatePlayback(active)
+        }
+        var statuses = source.statuses.makeAsyncIterator()
+        _ = try await source.start(format: Self.format)
+        #expect(await statuses.next() == .running)
+        poll(0)
+        poll(10, active: false)
+        poll(60)
+        taps.withLock { $0.last }?.emit(0.5)
+        poll(61)
+        poll(81)
+        #expect(await statuses.next() == .rebuilding)
+        #expect(await statuses.next() == .running)
+        poll(82)
+        now.withLock { $0 = 90 }
+        source.updatePlayback(false, attempt: 1) // A delayed poll from the retired tap.
+        poll(102)
+        #expect(await statuses.next() == .systemAudioSilent)
+        taps.withLock { $0.last }?.emit(0.5)
+        #expect(await statuses.next() == .running)
+        #expect(taps.withLock { $0.count } == 2)
+        await source.stop()
+    }
+
     @Test func failedRebuildIsRetriedByPollingAndOriginalStreamRecovers() async throws {
         let builds = Mutex(0), taps = Mutex<[TestTap]>([]), now = Mutex(0.0)
         let source = SystemAudioSource(clock: { now.withLock { $0 } }, build: { _, callback in

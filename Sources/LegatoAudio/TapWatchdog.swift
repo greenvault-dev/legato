@@ -1,10 +1,10 @@
 import Foundation
 
 /// Decides when the system-audio tap has gone silently dead (a denied permission or a macOS fault
-/// both deliver only zeros). Pure: time and observations are injected.
+/// can deliver zeros, or callbacks can stop entirely). Pure: time and observations are injected.
 ///
 /// An active output is only a hint: the other process can also be playing silence.
-/// Request one rebuild per sustained zero run, then warn if the replacement stays silent.
+/// Request one rebuild per sustained absence of signal, then warn if the replacement stays silent.
 /// Idle playback restarts the timer. Only actual signal clears a warning.
 public struct TapWatchdog: Sendable {
     public enum Action: Sendable, Equatable {
@@ -25,7 +25,7 @@ public struct TapWatchdog: Sendable {
         zeroSince = nil
     }
 
-    mutating func playbackEnded() {
+    private mutating func playbackEnded() {
         zeroSince = nil
         rebuildRequested = false
     }

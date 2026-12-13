@@ -9,9 +9,9 @@ import Synchronization
 /// What the app can show about the system-audio tap.
 public enum SystemAudioStatus: Sendable, Equatable {
     case running
-    /// The tap is being rebuilt (output device changed, or the watchdog saw only zeros).
+    /// The tap is being rebuilt (output device changed, or the watchdog detected no signal).
     case rebuilding
-    /// Another process has output open, but even the replacement tap has supplied only zeros.
+    /// Another process has output open, but even the replacement tap has supplied no signal.
     case systemAudioSilent
     case failed(String)
 }
@@ -31,7 +31,7 @@ public enum SystemAudioSourceError: Error, Sendable, Equatable {
 /// If the object is still missing, the lookup is retried a few times, then the tap runs without the exclusion.
 ///
 /// The tap is rebuilt when the default output device changes, when its sample rate changes (AirPods leaving
-/// A2DP for the headset profile once the mic starts), and when `TapWatchdog` sees only zeros while another
+/// A2DP for the headset profile once the mic starts), and when `TapWatchdog` detects no signal while another
 /// process plays. The converter is built for the rate the aggregate device runs at (`TapRate`), which is
 /// read after the device exists and checked again every second. The first needs no permission; the first start of a tap triggers the
 /// System Audio Recording prompt. Not covered by unit tests (real hardware); the app self-test does.
@@ -169,19 +169,12 @@ public final class SystemAudioSource: ResumableAudioSource {
     private func buildTap(format spec: AudioFormatSpec, generation: Int, attempt: Int) async throws -> SystemAudioTapLease {
         let deliver: @Sendable (AudioChunk?, Bool) -> Void = { [weak self] chunk, allZero in
             guard let self else { return }
-            let now = self.clock()
-            let rebuild = self.state.withLock { s -> Bool in
+            self.state.withLock { s in
                 // A retired callback must not reset a newer tap's silence timer or dismiss its warning.
-                guard s.armed, s.generation == generation, s.attempt == attempt else { return false }
+                guard s.armed, s.generation == generation, s.attempt == attempt else { return }
                 if let chunk { self.router.handle(chunk) }
-                guard !s.rebuilding else { return false }
-                let wasSilent = s.watchdog.reported
-                let action = s.watchdog.observe(allZero: allZero, otherProcessOutputting: s.outputting, at: now)
-                if action == .reportSilent { self.statusSink.yield(.systemAudioSilent) }
-                if wasSilent && !s.watchdog.reported { self.statusSink.yield(.running) }
-                return action == .rebuild
+                self.checkSignal(&s, hasSignal: !allZero)
             }
-            if rebuild { Task { await self.rebuild(expectedGeneration: generation, expectedAttempt: attempt, forSilence: true) } }
         }
         if let injectedBuild {
             return try await injectedBuild(spec) { chunk in deliver(chunk, chunk.samples.allSatisfy { $0 == 0 }) }
@@ -333,11 +326,25 @@ public final class SystemAudioSource: ResumableAudioSource {
 
     // MARK: Output device changes and the process list
 
-    func updatePlayback(_ outputting: Bool, generation: Int? = nil) {
+    /// A poll advances the same timer as a silent buffer. Any intervening signal resets it,
+    /// so a tap that stops calling back entirely cannot evade detection.
+    private func checkSignal(_ s: inout State, hasSignal: Bool) {
+        guard !s.rebuilding, s.tap != nil else { return }
+        let wasSilent = s.watchdog.reported
+        let action = s.watchdog.observe(allZero: !hasSignal, otherProcessOutputting: s.outputting, at: clock())
+        if action == .reportSilent { statusSink.yield(.systemAudioSilent) }
+        if wasSilent && !s.watchdog.reported { statusSink.yield(.running) }
+        if action == .rebuild {
+            let generation = s.generation, attempt = s.attempt
+            Task { await self.rebuild(expectedGeneration: generation, expectedAttempt: attempt, forSilence: true) }
+        }
+    }
+
+    func updatePlayback(_ outputting: Bool, generation: Int? = nil, attempt: Int? = nil) {
         state.withLock { s in
-            guard s.armed, generation == nil || generation == s.generation else { return }
+            guard s.armed, generation == nil || generation == s.generation, attempt == nil || attempt == s.attempt else { return }
             s.outputting = outputting
-            if !outputting { s.watchdog.playbackEnded() }
+            checkSignal(&s, hasSignal: false)
         }
     }
 
@@ -363,9 +370,9 @@ public final class SystemAudioSource: ResumableAudioSource {
         let own = ownPID
         let task = Task.detached { [weak self] in
             while !Task.isCancelled {
-                guard let self, self.state.withLock({ $0.armed && $0.generation == generation }) else { return }
+                guard let self, let attempt = self.state.withLock({ $0.armed && $0.generation == generation ? $0.attempt : nil }) else { return }
                 let others = (try? Self.outputPIDs()) ?? []
-                self.updatePlayback(others.contains { $0 != own }, generation: generation)
+                self.updatePlayback(others.contains { $0 != own }, generation: generation, attempt: attempt)
                 await self.rebuildIfRateChanged()
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
             }
