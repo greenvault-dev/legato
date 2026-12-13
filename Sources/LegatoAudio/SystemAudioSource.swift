@@ -9,10 +9,9 @@ import Synchronization
 /// What the app can show about the system-audio tap.
 public enum SystemAudioStatus: Sendable, Equatable {
     case running
-    /// The tap is being rebuilt (output device changed, or the watchdog saw only zeros).
+    /// The tap is being rebuilt (output device changed, or the watchdog detected no signal).
     case rebuilding
-    /// Another process is playing but the tap delivers only zeros, even after a rebuild:
-    /// check the System Audio Recording permission.
+    /// Another process has output open, but even the replacement tap has supplied no signal.
     case systemAudioSilent
     case failed(String)
 }
@@ -32,7 +31,7 @@ public enum SystemAudioSourceError: Error, Sendable, Equatable {
 /// If the object is still missing, the lookup is retried a few times, then the tap runs without the exclusion.
 ///
 /// The tap is rebuilt when the default output device changes, when its sample rate changes (AirPods leaving
-/// A2DP for the headset profile once the mic starts), and when `TapWatchdog` sees only zeros while another
+/// A2DP for the headset profile once the mic starts), and when `TapWatchdog` detects no signal while another
 /// process plays. The converter is built for the rate the aggregate device runs at (`TapRate`), which is
 /// read after the device exists and checked again every second. The first needs no permission; the first start of a tap triggers the
 /// System Audio Recording prompt. Not covered by unit tests (real hardware); the app self-test does.
@@ -52,6 +51,8 @@ public final class SystemAudioSource: ResumableAudioSource {
         var armed = false
         var format: AudioFormatSpec?
         var tap: SystemAudioTapLease?
+        var watchdog = TapWatchdog()
+        var outputting = false
         var rebuilding = false
         var generation = 0
         var attempt = 0
@@ -65,18 +66,6 @@ public final class SystemAudioSource: ResumableAudioSource {
     private final class ListenerBox: @unchecked Sendable {
         let block: AudioObjectPropertyListenerBlock
         init(_ block: @escaping AudioObjectPropertyListenerBlock) { self.block = block }
-    }
-
-    /// Watchdog state shared with the IO thread.
-    private final class Watch: Sendable {
-        private let dog = Mutex(TapWatchdog())
-        private let outputting = Mutex(false)
-        func setOutputting(_ v: Bool) { outputting.withLock { $0 = v } }
-        func observe(allZero: Bool, at now: TimeInterval) -> TapWatchdog.Action {
-            let other = outputting.withLock { $0 }
-            return dog.withLock { $0.observe(allZero: allZero, otherProcessOutputting: other, at: now) }
-        }
-        func reset() { dog.withLock { $0 = TapWatchdog() } }
     }
 
     /// Own-process exclusion lookup: 5 tries, 100 ms apart.
@@ -93,7 +82,6 @@ public final class SystemAudioSource: ResumableAudioSource {
     private let resumeSink: AsyncStream<Void>.Continuation
     private let state = Mutex(State())
     private let router = TapRouter()
-    private let watch = Watch()
     private let queue = DispatchQueue(label: "legato.systemaudio", qos: .userInitiated)
     private let ownPID = getpid()
     private let injectedBuild: SystemAudioTapBuilder?
@@ -124,7 +112,6 @@ public final class SystemAudioSource: ResumableAudioSource {
                 return true
             }
             guard accepted else { tap.close(); throw CancellationError() }
-            watch.reset()
             if injectedBuild == nil {
                 installListener(generation: token.generation)
                 startPolling(generation: token.generation)
@@ -148,6 +135,7 @@ public final class SystemAudioSource: ResumableAudioSource {
             if let expected, s.generation != expected { return nil }
             let previous = (s.tap, s.listener, s.poller)
             s.generation += 1; s.attempt += 1
+            s.watchdog = TapWatchdog(); s.outputting = false
             s.armed = format != nil; s.format = format
             s.tap = nil; s.listener = nil; s.poller = nil
             s.rebuilding = format != nil; s.failures = 0; s.retryAt = 0
@@ -179,14 +167,18 @@ public final class SystemAudioSource: ResumableAudioSource {
     // MARK: Tap lifecycle
 
     private func buildTap(format spec: AudioFormatSpec, generation: Int, attempt: Int) async throws -> SystemAudioTapLease {
-        let deliver: @Sendable (AudioChunk) -> Void = { [weak self] chunk in
+        let deliver: @Sendable (AudioChunk?, Bool) -> Void = { [weak self] chunk, allZero in
             guard let self else { return }
             self.state.withLock { s in
+                // A retired callback must not reset a newer tap's silence timer or dismiss its warning.
                 guard s.armed, s.generation == generation, s.attempt == attempt else { return }
-                self.router.handle(chunk)
+                if let chunk { self.router.handle(chunk) }
+                self.checkSignal(&s, allZero: allZero)
             }
         }
-        if let injectedBuild { return try await injectedBuild(spec, deliver) }
+        if let injectedBuild {
+            return try await injectedBuild(spec) { chunk in deliver(chunk, chunk.samples.allSatisfy { $0 == 0 }) }
+        }
         var excluded: [AudioObjectID] = []
         for attempt in 0..<Self.exclusionAttempts {
             if let own = Self.processObject(pid: ownPID) {
@@ -244,9 +236,7 @@ public final class SystemAudioSource: ResumableAudioSource {
         else { throw fail("tap format", -1) }
         handles.rate = asbd.mSampleRate
 
-        let block = Self.ioBlock(
-            format: tapFormat, converter: converter, onChunk: deliver, watch: watch,
-            onAction: { [weak self] action in self?.handle(action, generation: generation, attempt: attempt) })
+        let block = Self.ioBlock(format: tapFormat, converter: converter, deliver: deliver)
         err = AudioDeviceCreateIOProcIDWithBlock(&handles.proc, handles.aggregate, queue, block)
         guard err == noErr else { throw fail("AudioDeviceCreateIOProcIDWithBlock", err) }
         // The permission prompt appears on the first start of a device that contains a tap.
@@ -298,15 +288,16 @@ public final class SystemAudioSource: ResumableAudioSource {
     }
 
     /// One attempt owns only its lease. A slow obsolete attempt cannot publish over or destroy a newer tap.
-    func rebuild(expectedGeneration: Int? = nil, expectedAttempt: Int? = nil) async {
+    func rebuild(expectedGeneration: Int? = nil, expectedAttempt: Int? = nil, forSilence: Bool = false) async {
         let now = clock()
         let reserved = state.withLock { s -> (Int, Int, AudioFormatSpec, SystemAudioTapLease?)? in
             guard s.armed, !s.rebuilding, now >= s.retryAt, let format = s.format else { return nil }
             if let expectedGeneration, s.generation != expectedGeneration { return nil }
             if let expectedAttempt, s.attempt != expectedAttempt { return nil }
+            if forSilence && !s.watchdog.rebuildRequested { return nil }
             let previous = s.tap
             s.tap = nil; s.rebuilding = true; s.attempt += 1
-            statusSink.yield(.rebuilding)
+            if !forSilence || !s.watchdog.reported { statusSink.yield(.rebuilding) }
             return (s.generation, s.attempt, format, previous)
         }
         guard let (generation, attempt, format, previous) = reserved else { return }
@@ -316,8 +307,8 @@ public final class SystemAudioSource: ResumableAudioSource {
             let accepted = state.withLock { s -> Bool in
                 guard s.armed, s.generation == generation, s.attempt == attempt else { return false }
                 s.tap = tap; s.rebuilding = false; s.failures = 0; s.retryAt = 0
-                watch.reset()
-                statusSink.yield(.running)
+                s.watchdog.resetWindow()
+                statusSink.yield(s.watchdog.reported ? .systemAudioSilent : .running)
                 resumeSink.yield(())
                 return true
             }
@@ -333,19 +324,37 @@ public final class SystemAudioSource: ResumableAudioSource {
         }
     }
 
-    private func handle(_ action: TapWatchdog.Action, generation: Int, attempt: Int) {
-        switch action {
-        case .none: break
-        case .rebuild: Task { await rebuild(expectedGeneration: generation, expectedAttempt: attempt) }
-        case .reportSilent:
-            state.withLock { s in
-                guard s.armed, s.generation == generation, s.attempt == attempt else { return }
-                statusSink.yield(.systemAudioSilent)
-            }
+    // MARK: Output device changes and the process list
+
+    /// A poll advances the same timer as a silent buffer. Any intervening signal resets it,
+    /// so a tap that stops calling back entirely cannot evade detection.
+    private func checkSignal(_ s: inout State, allZero: Bool? = nil) {
+        guard !s.rebuilding, s.tap != nil else { return }
+        let wasSilent = s.watchdog.reported
+        let action: TapWatchdog.Action
+        if let allZero {
+            action = s.watchdog.observe(allZero: allZero, otherProcessOutputting: s.outputting, at: clock())
+        } else {
+            action = s.watchdog.poll(otherProcessOutputting: s.outputting, at: clock())
+        }
+        if action == .reportSilent {
+            statusSink.yield(.systemAudioSilent)
+            s.watchdog.warningDelivered(at: clock())
+        }
+        if wasSilent && !s.watchdog.reported { statusSink.yield(.running) }
+        if action == .rebuild {
+            let generation = s.generation, attempt = s.attempt
+            Task { await self.rebuild(expectedGeneration: generation, expectedAttempt: attempt, forSilence: true) }
         }
     }
 
-    // MARK: Output device changes and the process list
+    func updatePlayback(_ outputting: Bool, generation: Int? = nil, attempt: Int? = nil) {
+        state.withLock { s in
+            guard s.armed, generation == nil || generation == s.generation, attempt == nil || attempt == s.attempt else { return }
+            s.outputting = outputting
+            checkSignal(&s)
+        }
+    }
 
     private func installListener(generation: Int) {
         let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
@@ -366,14 +375,14 @@ public final class SystemAudioSource: ResumableAudioSource {
 
     /// Once a second: watches other playback and repairs missing or rate-changed taps with bounded backoff.
     private func startPolling(generation: Int) {
-        let (watch, own) = (watch, ownPID)
+        let own = ownPID
         let task = Task.detached { [weak self] in
             while !Task.isCancelled {
-                guard let self, self.state.withLock({ $0.armed && $0.generation == generation }) else { return }
+                guard let self, let attempt = self.state.withLock({ $0.armed && $0.generation == generation ? $0.attempt : nil }) else { return }
                 let others = (try? Self.outputPIDs()) ?? []
-                watch.setOutputting(others.contains { $0 != own })
+                self.updatePlayback(others.contains { $0 != own }, generation: generation, attempt: attempt)
                 await self.rebuildIfRateChanged()
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                do { try await Task.sleep(for: .seconds(TapWatchdog.playbackPollSeconds)) } catch { return }
             }
         }
         let accepted = state.withLock { s -> Bool in
@@ -387,14 +396,12 @@ public final class SystemAudioSource: ResumableAudioSource {
     /// Built outside any actor: a closure formed in an isolated context inherits that isolation,
     /// and Swift 6 traps when Core Audio calls it on its own thread.
     nonisolated private static func ioBlock(
-        format: AVAudioFormat, converter: BufferConverter, onChunk: @escaping @Sendable (AudioChunk) -> Void, watch: Watch,
-        onAction: @escaping @Sendable (TapWatchdog.Action) -> Void
+        format: AVAudioFormat, converter: BufferConverter, deliver: @escaping @Sendable (AudioChunk?, Bool) -> Void
     ) -> AudioDeviceIOBlock {
         { _, inData, _, _, _ in
             guard let buffer = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: inData, deallocator: nil) else { return }
-            let action = watch.observe(allZero: isAllZero(buffer), at: ProcessInfo.processInfo.systemUptime)
-            if action != .none { onAction(action) }
-            if let chunk = converter.convert(buffer) { onChunk(chunk) }
+            let allZero = isAllZero(buffer)
+            deliver(converter.convert(buffer), allZero)
         }
     }
 

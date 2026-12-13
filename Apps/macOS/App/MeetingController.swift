@@ -198,7 +198,7 @@ final class MeetingController {
             #if LEGATO_INTERNAL
             if let speakerFixture {
                 mic = speakerFixture.microphone()
-                system = nil
+                if !speakerFixture.capturesSystemAudio { system = nil }
             }
             #endif
             do {
@@ -283,7 +283,7 @@ final class MeetingController {
     /// connection that is down (the audio still records).
     var liveWarning: String? {
         switch tapStatus {
-        case .systemAudioSilent: return "The other side is silent. Allow Legato under System Settings, Privacy & Security, System Audio Recording."
+        case .systemAudioSilent: return "No system audio. Check recording access if you hear speech."
         case .failed(let reason): return "System audio stopped: \(reason)"
         default: break
         }

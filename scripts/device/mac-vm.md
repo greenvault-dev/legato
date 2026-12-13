@@ -101,3 +101,5 @@ After testing, end guest takes/probes, release input, and close only test-owned 
 ```
 
 Record what remains running. The nightly sweep handles idle VM storage at the default path.
+
+For driverless meeting capture in a guest without a microphone, add `--meetings-speaker-fixture-system-audio` alongside `--meetings-speaker-fixture <guest-directory>`. This opts into **real guest system audio recording**. Use only in an isolated guest with synthetic playback. Grant the guest app System Audio Recording access, then play the reference from a separate guest process while recording. Compare the decoded system track against that reference. The microphone and provider replies still come from the fixture, so the displayed transcript cannot establish capture accuracy. Without this extra argument the fixture stays fully offline and never opens a tap.

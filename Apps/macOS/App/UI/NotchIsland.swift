@@ -139,3 +139,17 @@ struct NotchIsland<Content: View>: View {
         if !style.attached { shape.stroke(.white.opacity(0.1), lineWidth: 0.5) }
     }
 }
+
+/// The panel controller owns the frame during expansion and collapse. Asking SwiftUI
+/// to resize the window as well can create an AppKit constraint loop during Stop.
+@MainActor
+func islandHostingView<Content: View>(rootView: Content) -> NSHostingView<Content> {
+    let hosting = IslandHostingView(rootView: rootView)
+    hosting.sizingOptions = []
+    hosting.autoresizingMask = [.width, .height]
+    return hosting
+}
+
+private final class IslandHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}

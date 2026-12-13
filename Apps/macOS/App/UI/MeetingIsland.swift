@@ -11,9 +11,6 @@ private final class MeetingIslandPanel: NSPanel {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
-private final class MeetingIslandHostingView<Content: View>: NSHostingView<Content> {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
 
 @MainActor @Observable
 private final class MeetingIslandModel {
@@ -179,7 +176,7 @@ final class MeetingIslandController {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.becomesKeyOnlyIfNeeded = true
-        panel.contentView = MeetingIslandHostingView(rootView: MeetingIslandView(
+        panel.contentView = islandHostingView(rootView: MeetingIslandView(
             controller: controller, model: model, pillClicked: { [weak self] in self?.pillClicked() },
             cardClicked: { [weak self] in self?.cardClicked() }))
         return panel
