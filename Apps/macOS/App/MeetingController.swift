@@ -198,7 +198,7 @@ final class MeetingController {
             #if LEGATO_INTERNAL
             if let speakerFixture {
                 mic = speakerFixture.microphone()
-                system = nil
+                if !speakerFixture.capturesSystemAudio { system = nil }
             }
             #endif
             do {

@@ -24,6 +24,9 @@ final class MeetingSpeakerFixture: Sendable {
         let text: String
     }
 
+    /// Only a deliberate launch argument may enable real capture alongside the offline fixture.
+    let capturesSystemAudio = CommandLine.arguments.contains("--meetings-speaker-fixture-system-audio")
+
     private let folder: URL
     private let samples: [Float]
     private let script: Script
