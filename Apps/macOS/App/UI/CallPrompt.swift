@@ -10,9 +10,6 @@ private final class CallPromptPanel: NSPanel {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
-private final class CallPromptHostingView<Content: View>: NSHostingView<Content> {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
 
 @MainActor @Observable
 private final class CallPromptModel {
@@ -81,7 +78,7 @@ final class CallPromptController {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.becomesKeyOnlyIfNeeded = true
-        panel.contentView = CallPromptHostingView(rootView: CallPromptView(
+        panel.contentView = islandHostingView(rootView: CallPromptView(
             model: model, record: { [weak self] in self?.hide(); self?.onRecord() }, dismiss: { [weak self] in self?.hide() }))
         return panel
     }

@@ -28,9 +28,6 @@ private final class DictationPillPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
-private final class DictationPillHostingView<Content: View>: NSHostingView<Content> {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
 
 private struct ComposerMagicRewrite {
     let source: String
@@ -269,10 +266,7 @@ private struct ComposerDeparture {
         panel.hasShadow = true
         panel.becomesKeyOnlyIfNeeded = true
         let content = DictationPillView(session: session, settings: settings, actions: actions, model: model, presentation: presentation)
-        let hosting = DictationPillHostingView(rootView: content)
-        hosting.sizingOptions = []
-        hosting.autoresizingMask = [.width, .height]
-        panel.contentView = hosting
+        panel.contentView = islandHostingView(rootView: content)
         return panel
     }
 
