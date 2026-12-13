@@ -283,7 +283,7 @@ final class MeetingController {
     /// connection that is down (the audio still records).
     var liveWarning: String? {
         switch tapStatus {
-        case .systemAudioSilent: return "The other side is silent. Allow Legato under System Settings, Privacy & Security, System Audio Recording."
+        case .systemAudioSilent: return "No system audio detected. If you hear speech, check Legato’s System Audio Recording permission."
         case .failed(let reason): return "System audio stopped: \(reason)"
         default: break
         }

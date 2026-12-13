@@ -3,9 +3,9 @@ import Foundation
 /// Decides when the system-audio tap has gone silently dead (a denied permission or a macOS fault
 /// both deliver only zeros). Pure: time and observations are injected.
 ///
-/// Zeros count only while another process has output running; silence on the call itself never
-/// triggers. After `threshold` seconds of that it asks for one rebuild, and after another
-/// `threshold` seconds of the same it reports once. Any real audio, or nobody playing, starts over.
+/// An active output is only a hint: the other process can also be playing silence.
+/// Request one rebuild per sustained zero run, then warn if the replacement stays silent.
+/// Idle playback restarts the timer. Only actual signal clears a warning.
 public struct TapWatchdog: Sendable {
     public enum Action: Sendable, Equatable {
         case none
@@ -17,8 +17,18 @@ public struct TapWatchdog: Sendable {
 
     private let threshold: TimeInterval
     private var zeroSince: TimeInterval?
-    private var rebuilt = false
-    private var reported = false
+    private(set) var rebuildRequested = false
+    private(set) var reported = false
+
+    /// A successful build establishes a new observation window, not proof of signal.
+    mutating func didRebuild() {
+        zeroSince = nil
+    }
+
+    mutating func playbackEnded() {
+        zeroSince = nil
+        rebuildRequested = false
+    }
 
     public init(threshold: TimeInterval = 20) {
         self.threshold = threshold
@@ -26,16 +36,15 @@ public struct TapWatchdog: Sendable {
 
     public mutating func observe(allZero: Bool, otherProcessOutputting: Bool, at now: TimeInterval) -> Action {
         guard allZero, otherProcessOutputting else {
-            zeroSince = nil
-            rebuilt = false
-            reported = false
+            playbackEnded()
+            if !allZero { reported = false }
             return .none
         }
         let since = zeroSince ?? now
         zeroSince = since
         guard now - since >= threshold else { return .none }
-        if !rebuilt {
-            rebuilt = true
+        if !rebuildRequested {
+            rebuildRequested = true
             zeroSince = now
             return .rebuild
         }
