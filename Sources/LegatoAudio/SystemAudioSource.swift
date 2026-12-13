@@ -297,7 +297,7 @@ public final class SystemAudioSource: ResumableAudioSource {
             if forSilence && !s.watchdog.rebuildRequested { return nil }
             let previous = s.tap
             s.tap = nil; s.rebuilding = true; s.attempt += 1
-            statusSink.yield(.rebuilding)
+            if !forSilence || !s.watchdog.reported { statusSink.yield(.rebuilding) }
             return (s.generation, s.attempt, format, previous)
         }
         guard let (generation, attempt, format, previous) = reserved else { return }
@@ -337,7 +337,10 @@ public final class SystemAudioSource: ResumableAudioSource {
         } else {
             action = s.watchdog.poll(otherProcessOutputting: s.outputting, at: clock())
         }
-        if action == .reportSilent { statusSink.yield(.systemAudioSilent) }
+        if action == .reportSilent {
+            statusSink.yield(.systemAudioSilent)
+            s.watchdog.warningDelivered(at: clock())
+        }
         if wasSilent && !s.watchdog.reported { statusSink.yield(.running) }
         if action == .rebuild {
             let generation = s.generation, attempt = s.attempt

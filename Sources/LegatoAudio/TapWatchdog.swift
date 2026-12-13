@@ -4,7 +4,7 @@ import Foundation
 /// can deliver zeros, or callbacks can stop entirely). Pure: time and observations are injected.
 ///
 /// An active output is only a hint: the other process can also be playing silence.
-/// Request one rebuild per sustained absence of signal, then warn if the replacement stays silent.
+/// Try rapid recovery once per dropout. After warning, keep retrying at the normal interval.
 /// Idle playback restarts the timer. Only actual signal clears a warning.
 public struct TapWatchdog: Sendable {
     public enum Action: Sendable, Equatable {
@@ -28,10 +28,18 @@ public struct TapWatchdog: Sendable {
 
     /// A successful build establishes a new observation window, not proof of signal.
     mutating func resetWindow() {
+        if reported { rebuildRequested = false }
         quietSince = nil
         zeroBufferSince = nil
         flowSince = nil
         rapidRetryArmed = false
+    }
+
+    /// Once the caller has displayed the warning, allow another slow repair without
+    /// dismissing it. Until then a queued warning must not cause another rebuild.
+    mutating func warningDelivered(at now: TimeInterval) {
+        resetWindow()
+        quietSince = now
     }
 
     public init(threshold: TimeInterval = 20) {

@@ -53,6 +53,11 @@ private actor RecoveredChunks {
         replacement.emit(0)
         #expect(await statuses.next() == .systemAudioSilent)
 
+        now.withLock { $0 = 60 }
+        replacement.emit(0)
+        #expect(await statuses.next() == .systemAudioSilent)
+        #expect(taps.withLock { $0.count } == 3)
+
         // Simulate a queued callback from the retired lease and then a route change.
         original.callback(AudioChunk(samples: [0.5], format: Self.format))
         await source.rebuild()
