@@ -173,7 +173,7 @@ public final class SystemAudioSource: ResumableAudioSource {
                 // A retired callback must not reset a newer tap's silence timer or dismiss its warning.
                 guard s.armed, s.generation == generation, s.attempt == attempt else { return }
                 if let chunk { self.router.handle(chunk) }
-                self.checkSignal(&s, hasSignal: !allZero)
+                self.checkSignal(&s, allZero: allZero)
             }
         }
         if let injectedBuild {
@@ -307,7 +307,7 @@ public final class SystemAudioSource: ResumableAudioSource {
             let accepted = state.withLock { s -> Bool in
                 guard s.armed, s.generation == generation, s.attempt == attempt else { return false }
                 s.tap = tap; s.rebuilding = false; s.failures = 0; s.retryAt = 0
-                s.watchdog.didRebuild()
+                s.watchdog.resetWindow()
                 statusSink.yield(s.watchdog.reported ? .systemAudioSilent : .running)
                 resumeSink.yield(())
                 return true
@@ -328,10 +328,15 @@ public final class SystemAudioSource: ResumableAudioSource {
 
     /// A poll advances the same timer as a silent buffer. Any intervening signal resets it,
     /// so a tap that stops calling back entirely cannot evade detection.
-    private func checkSignal(_ s: inout State, hasSignal: Bool) {
+    private func checkSignal(_ s: inout State, allZero: Bool? = nil) {
         guard !s.rebuilding, s.tap != nil else { return }
         let wasSilent = s.watchdog.reported
-        let action = s.watchdog.observe(allZero: !hasSignal, otherProcessOutputting: s.outputting, at: clock())
+        let action: TapWatchdog.Action
+        if let allZero {
+            action = s.watchdog.observe(allZero: allZero, otherProcessOutputting: s.outputting, at: clock())
+        } else {
+            action = s.watchdog.poll(otherProcessOutputting: s.outputting, at: clock())
+        }
         if action == .reportSilent { statusSink.yield(.systemAudioSilent) }
         if wasSilent && !s.watchdog.reported { statusSink.yield(.running) }
         if action == .rebuild {
@@ -344,7 +349,7 @@ public final class SystemAudioSource: ResumableAudioSource {
         state.withLock { s in
             guard s.armed, generation == nil || generation == s.generation, attempt == nil || attempt == s.attempt else { return }
             s.outputting = outputting
-            checkSignal(&s, hasSignal: false)
+            checkSignal(&s)
         }
     }
 
@@ -374,7 +379,7 @@ public final class SystemAudioSource: ResumableAudioSource {
                 let others = (try? Self.outputPIDs()) ?? []
                 self.updatePlayback(others.contains { $0 != own }, generation: generation, attempt: attempt)
                 await self.rebuildIfRateChanged()
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                do { try await Task.sleep(for: .seconds(TapWatchdog.playbackPollSeconds)) } catch { return }
             }
         }
         let accepted = state.withLock { s -> Bool in

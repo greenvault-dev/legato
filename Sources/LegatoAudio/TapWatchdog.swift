@@ -15,40 +15,68 @@ public struct TapWatchdog: Sendable {
         case reportSilent
     }
 
+    static let playbackPollSeconds: TimeInterval = 1
+    // A guest capture recovered after restarting at 250 ms of exact zeros mid-playback.
+    private static let dropoutSeconds: TimeInterval = 0.25
     private let threshold: TimeInterval
-    private var zeroSince: TimeInterval?
+    private var quietSince: TimeInterval?
+    private var zeroBufferSince: TimeInterval?
+    private var flowSince: TimeInterval?
+    private var rapidRetryArmed = false
     private(set) var rebuildRequested = false
     private(set) var reported = false
 
     /// A successful build establishes a new observation window, not proof of signal.
-    mutating func didRebuild() {
-        zeroSince = nil
-    }
-
-    private mutating func playbackEnded() {
-        zeroSince = nil
-        rebuildRequested = false
+    mutating func resetWindow() {
+        quietSince = nil
+        zeroBufferSince = nil
+        flowSince = nil
+        rapidRetryArmed = false
     }
 
     public init(threshold: TimeInterval = 20) {
         self.threshold = threshold
     }
 
-    public mutating func observe(allZero: Bool, otherProcessOutputting: Bool, at now: TimeInterval) -> Action {
-        guard allZero, otherProcessOutputting else {
-            playbackEnded()
-            if !allZero { reported = false }
+    /// A poll can detect missing callbacks, but cannot prove the tap supplied exact zeros.
+    mutating func poll(otherProcessOutputting: Bool, at now: TimeInterval) -> Action {
+        guard otherProcessOutputting else {
+            resetWindow()
+            rebuildRequested = false
             return .none
         }
-        let since = zeroSince ?? now
-        zeroSince = since
-        guard now - since >= threshold else { return .none }
-        if !rebuildRequested {
+        return checkSilence(at: now, rapidRetry: false)
+    }
+
+    public mutating func observe(allZero: Bool, otherProcessOutputting: Bool, at now: TimeInterval) -> Action {
+        if !allZero { reported = false }
+        guard otherProcessOutputting else { return poll(otherProcessOutputting: false, at: now) }
+        if !allZero {
+            // Require a fresh interval of healthy playback after each repair. A single
+            // blip cannot arm another rapid retry, and brief zero crossings are harmless.
+            if let start = zeroBufferSince, now - start >= Self.dropoutSeconds { flowSince = nil }
+            let start = flowSince ?? now
+            flowSince = start
+            rapidRetryArmed = now - start >= Self.playbackPollSeconds
+            zeroBufferSince = nil
+            quietSince = nil
+            rebuildRequested = false
+            return .none
+        }
+        let start = zeroBufferSince ?? now
+        zeroBufferSince = start
+        return checkSilence(at: now, rapidRetry: rapidRetryArmed && now - start >= Self.dropoutSeconds)
+    }
+
+    private mutating func checkSilence(at now: TimeInterval, rapidRetry: Bool) -> Action {
+        let since = quietSince ?? now
+        quietSince = since
+        if !rebuildRequested && (rapidRetry || now - since >= threshold) {
             rebuildRequested = true
-            zeroSince = now
+            quietSince = now
             return .rebuild
         }
-        guard !reported else { return .none }
+        guard rebuildRequested, !reported, now - since >= threshold else { return .none }
         reported = true
         return .reportSilent
     }
